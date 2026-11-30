@@ -12,6 +12,8 @@ Docs automaticas: http://localhost:8000/docs
 """
 import os
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 
 # El motor vive en src/ e importa climate_tools / rotation_score por nombre.
@@ -47,19 +49,39 @@ GEE_OK = False
 GEE_ERROR = None
 
 
+GEE_REINTENTO_S = 30          # si fallo, se vuelve a intentar como mucho cada 30 s
+_gee_lock = threading.Lock()
+_gee_ultimo_intento = 0.0
+
+
+def _iniciar_gee():
+    """Inicializa Google Earth Engine con la llave del entorno."""
+    global GEE_OK, GEE_ERROR, _gee_ultimo_intento
+    with _gee_lock:
+        if GEE_OK:
+            return
+        _gee_ultimo_intento = time.time()
+        try:
+            pe.init_ee(config.GEE_KEY_PATH)
+            GEE_OK, GEE_ERROR = True, None
+        except Exception as e:
+            GEE_OK, GEE_ERROR = False, str(e)
+
+
+def _reintentar_gee():
+    """Si el arranque fallo (p. ej. la Orange Pi arranco antes de tener internet tras un corte de luz),
+    vuelve a intentarlo en la siguiente consulta, sin reiniciar el contenedor."""
+    if not GEE_OK and time.time() - _gee_ultimo_intento >= GEE_REINTENTO_S:
+        _iniciar_gee()
+
+
 @app.on_event("startup")
 def _startup():
-    """Inicializa Google Earth Engine una sola vez, con la llave del entorno."""
-    global GEE_OK, GEE_ERROR
-    try:
-        pe.init_ee(config.GEE_KEY_PATH)
-        GEE_OK = True
-    except Exception as e:
-        GEE_OK = False
-        GEE_ERROR = str(e)
+    _iniciar_gee()
 
 
 def _necesita_gee():
+    _reintentar_gee()
     if not GEE_OK:
         raise HTTPException(
             status_code=503,
@@ -116,6 +138,7 @@ class AreaIn(BaseModel):
 @app.get("/salud", tags=["sistema"])
 def salud():
     """Ping. Estado del API, de GEE y de la cache."""
+    _reintentar_gee()
     return {"estado": "ok", "gee": GEE_OK, "cultivos": int(len(CROPS)),
             "cache": config.CACHE_ENABLED, "proc_version": config.PROC_VERSION}
 
